@@ -78,7 +78,7 @@ jobs:
     needs: resolve-release
     runs-on: ${{ matrix.runner }}
     env:
-      RUSTUP_TOOLCHAIN: "1.100.0"
+      RUSTUP_TOOLCHAIN: stable
     strategy:
       fail-fast: false
       matrix:
@@ -119,7 +119,7 @@ jobs:
       - name: Install release Rust toolchain
         shell: bash
         run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup update "$RUSTUP_TOOLCHAIN" --no-self-update
           rustc --version
           cargo --version
 

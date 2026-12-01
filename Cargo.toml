@@ -3,6 +3,7 @@ name = "papyru2"
 version = "0.72.0"
 publish = false
 edition = "2024"
+rust-version = "1.100"
 build = "build.rs"
 
 [package.metadata.bundle]
