@@ -77,6 +77,8 @@ jobs:
     name: Build ${{ matrix.platform }} portable zip
     needs: resolve-release
     runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.0"
     strategy:
       fail-fast: false
       matrix:
@@ -90,6 +92,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ needs.resolve-release.outputs.release_tag }}
 
       - name: Install Linux build prerequisites
         if: matrix.platform == 'linux'
@@ -112,8 +116,10 @@ jobs:
             libzstd-dev \
             pkg-config
 
-      - name: Show Rust toolchain
+      - name: Install release Rust toolchain
+        shell: bash
         run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           rustc --version
           cargo --version
 
