@@ -1139,7 +1139,8 @@ mod tests {
             if pid == probe.pid {
                 let mut class = [0_u16; 256];
                 let length = unsafe { GetClassNameW(hwnd, &mut class) };
-                if String::from_utf16_lossy(&class[..length as usize]) == "Zed::Window" {
+                let class_name = String::from_utf16_lossy(&class[..length as usize]);
+                if matches!(class_name.as_str(), "GpuiFast::Window" | "Zed::Window") {
                     probe.hwnd = hwnd;
                     return BOOL(0);
                 }
