@@ -6525,7 +6525,7 @@ dependencies = [
 
 [[package]]
 name = "papyru2"
-version = "0.72.0"
+version = "0.73.0"
 dependencies = [
  "anyhow",
  "chrono",
