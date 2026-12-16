@@ -470,12 +470,15 @@ mod association_dispatch_tests {
 
     fn assert_key_routes_once(cx: &mut TestAppContext, key: &str, expected: (usize, usize, usize)) {
         cx.update(gpui_kit::init);
-        let (window, input) = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::open_window(Default::default(), cx, |window, cx| {
                 cx.new(|cx| SingleLineInput::new(window, Default::default(), cx))
             })
-            .expect("test window")
         });
+        let (window, input) = cx
+            .foreground_executor()
+            .block_test(opening)
+            .expect("test window");
         let events = Rc::new(Cell::new((0, 0, 0)));
         cx.update(|cx| {
             let events = events.clone();

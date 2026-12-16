@@ -946,7 +946,7 @@ fn startup_window_position_expected_bounds_for_close_save(
 }
 
 #[cfg(target_os = "windows")]
-fn window_hwnd(window: &Window) -> Option<HWND> {
+pub(crate) fn window_hwnd(window: &Window) -> Option<HWND> {
     let handle = <Window as HasWindowHandle>::window_handle(window).ok()?;
 
     match handle.as_raw() {
@@ -1482,11 +1482,7 @@ impl Papyru2App {
                     }
                     FileTreeEvent::PriorityDailyLoadCompleted(daily_dir) => {
                         let startup_position_started = Instant::now();
-                        let prepared = this.apply_req_ftr18_startup_daily_folder_positioning(
-                            daily_dir.clone(),
-                            window,
-                            cx,
-                        );
+                        let prepared = this.apply_req_ftr18_startup_daily_folder_positioning(daily_dir, cx);
                         crate::log::boot_profile_mark_timing(
                             "startup.file_tree_priority_daily_positioning",
                             startup_position_started.elapsed(),
@@ -1508,7 +1504,7 @@ impl Papyru2App {
                 move |this, _, event: &crate::top_bars::TopBarsEvent, window, cx| match event {
                     crate::top_bars::TopBarsEvent::PressFolderRefresh => {
                         trace_debug("app received TopBarsEvent::PressFolderRefresh");
-                        this.handle_folder_refresh_button(window, cx);
+                        this.handle_folder_refresh_button(cx);
                     }
                     crate::top_bars::TopBarsEvent::PressPlus => {
                         trace_debug("app received TopBarsEvent::PressPlus");
@@ -1708,11 +1704,8 @@ impl Papyru2App {
         };
 
         let startup_position_started = Instant::now();
-        let startup_position_prepared = this.apply_req_ftr18_startup_daily_folder_positioning(
-            startup_daily_dir.clone(),
-            window,
-            cx,
-        );
+        let startup_position_prepared =
+            this.apply_req_ftr18_startup_daily_folder_positioning(&startup_daily_dir, cx);
         this.pending_startup_daily_dir =
             crate::file_tree::req_boot_pending_startup_daily_dir_after_initial_position_attempt(
                 startup_daily_dir.clone(),
@@ -3536,7 +3529,7 @@ pub fn run() {
         cx.spawn(async move |cx| {
             crate::log::boot_profile_mark("startup.open_window_async_enter");
             let open_window_started = Instant::now();
-            let open_window_result = cx.update(|cx| {
+            let opening = cx.update(|cx| {
                 gpui_kit::open_window(window_options, cx, move |window, cx| {
                     let content_build_started = Instant::now();
                     crate::log::boot_profile_mark("startup.open_window_callback_enter");
@@ -3650,7 +3643,7 @@ pub fn run() {
                 })
             });
 
-            match open_window_result {
+            match opening.await {
                 Ok((_window_handle, _content)) => crate::log::boot_profile_mark_timing(
                     "startup.open_window",
                     open_window_started.elapsed(),

@@ -949,11 +949,11 @@ impl FileTreeView {
         Some((target_index, last_index, padding_rows))
     }
 
-    pub fn apply_req_ftr18_startup_daily_folder_position(
+    fn apply_req_ftr18_startup_daily_folder_position(
         &mut self,
         daily_dir: &Path,
         cx: &mut Context<Self>,
-    ) -> Option<(usize, usize)> {
+    ) -> bool {
         let Some((target_index, last_index, padding_rows)) = self
             .apply_req_frt27_consistent_dynamic_padding_for_daily_dir(
                 daily_dir,
@@ -966,8 +966,17 @@ impl FileTreeView {
                 daily_dir.display(),
                 self.tree_root_dir.display()
             ));
-            return None;
+            return false;
         };
+
+        // Strict alignment also scrolls an already-visible day to the top.
+        // Submit the final position with the items, without an intermediate bottom frame.
+        self.tree_state.update(cx, |state, cx| {
+            state.set_selected_index(Some(target_index), cx);
+            state
+                .scroll_handle()
+                .scroll_to_item_strict(target_index, ScrollStrategy::Top);
+        });
 
         crate::log::trace_debug(format!(
             "file_tree req-ftr18 startup positioning prepared daily_dir={} target_index={} last_index={} padding_rows={}",
@@ -977,7 +986,7 @@ impl FileTreeView {
             padding_rows
         ));
 
-        Some((target_index, last_index))
+        true
     }
 
     pub fn selection_count(&self) -> usize {
@@ -1449,6 +1458,62 @@ impl FileTreeView {
     }
 }
 
+#[cfg(windows)]
+fn schedule_startup_paint_fallback(window: &mut Window, cx: &App) {
+    // GPUI Fast 0.1.23 can miss the first Windows frame after an async load.
+    // Allow its 30 Hz inactive frame interval to pass. A normal frame cancels
+    // the fallback, so a healthy window never receives an extra native paint.
+    let delay = cx
+        .background_executor()
+        .timer(std::time::Duration::from_millis(50));
+    let fallback = window.spawn(cx, async move |cx| {
+        delay.await;
+        let _ = cx.update(|window, _| {
+            if let Some(hwnd) = crate::app::window_hwnd(window) {
+                // SAFETY: The live window owns this HWND. Queue WM_PAINT
+                // without synchronously re-entering GPUI or erasing the background.
+                let queued = unsafe {
+                    windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false)
+                };
+                crate::log::runtime_profile_mark_detail(
+                    "file_tree.startup_redraw",
+                    format!("queued={}", queued.as_bool()),
+                );
+            }
+        });
+    });
+    window.on_next_frame(move |_, _| drop(fallback));
+}
+
+// A virtual list can build a row just to measure it. Only count a paint inside
+// the viewport, after the full scan, and never count scroll padding.
+fn profile_first_tree_row(row: Div, index: usize, item_id: &str, day: Option<&Path>) -> Div {
+    static PAINTED: std::sync::Once = std::sync::Once::new();
+    if PAINTED.is_completed() {
+        return row;
+    }
+
+    let daily_folder =
+        day.is_some_and(|path| comparable_path(path) == comparable_path(Path::new(item_id)));
+    row.child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                if bounds.intersects(&window.content_mask().bounds) {
+                    PAINTED.call_once(|| {
+                        crate::log::runtime_profile_mark_detail(
+                            "file_tree.first_visible_row_painted",
+                            format!("index={index} daily_folder={daily_folder}"),
+                        );
+                    });
+                }
+            },
+        )
+        .absolute()
+        .size_full(),
+    )
+}
+
 impl Render for FileTreeView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let background_rgb_hex = self.ui_color_config.background_rgb_hex;
@@ -1559,6 +1624,17 @@ impl Render for FileTreeView {
                         row_content
                     };
 
+                    let row_content = row_content.when(
+                        this.initial_load_completed && crate::log::req_runtime_profile_enabled(),
+                        |row| {
+                            profile_first_tree_row(
+                                row,
+                                ix,
+                                &item_id,
+                                this.req_frt27_padding_daily_dir.as_deref(),
+                            )
+                        },
+                    );
                     let row = ListItem::new(ix)
                         .selected(use_native_tree_selection_highlight(
                             tree_selected,
@@ -3429,11 +3505,7 @@ impl crate::app::Papyru2App {
         restored_selection
     }
 
-    pub(crate) fn handle_folder_refresh_button(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn handle_folder_refresh_button(&mut self, cx: &mut Context<Self>) {
         crate::log::trace_debug("folder_refresh_button click received");
         let daily_dir_plan =
             req_ftr23_daily_dir_plan(crate::file_update_handler::ensure_daily_directory(
@@ -3448,7 +3520,7 @@ impl crate::app::Papyru2App {
                     "file_tree req-ftr23 refresh daily_dir ensured path={}",
                     daily_dir.display()
                 ));
-                self.apply_req_ftr18_startup_daily_folder_positioning(daily_dir, window, cx);
+                self.apply_req_ftr18_startup_daily_folder_positioning(&daily_dir, cx);
             }
             ReqFtr23DailyDirPlan::RefreshOnly { ensure_error } => {
                 crate::log::trace_debug(format!(
@@ -3463,81 +3535,12 @@ impl crate::app::Papyru2App {
 
     pub(crate) fn apply_req_ftr18_startup_daily_folder_positioning(
         &mut self,
-        daily_dir: PathBuf,
-        window: &mut Window,
+        daily_dir: &Path,
         cx: &mut Context<Self>,
     ) -> bool {
-        let immediate_plan = self.file_tree.update(cx, |file_tree, cx| {
-            file_tree.apply_req_ftr18_startup_daily_folder_position(daily_dir.as_path(), cx)
-        });
-        let Some((target_index, last_index)) = immediate_plan else {
-            crate::log::trace_debug(format!(
-                "file_tree req-ftr18 startup immediate prepared=false daily_dir={}",
-                daily_dir.display()
-            ));
-            return false;
-        };
-
-        self.file_tree.update(cx, |file_tree, cx| {
-            file_tree.tree_state.update(cx, |state, cx| {
-                state.set_selected_index(Some(last_index), cx);
-                state.scroll_to_item(last_index, gpui_kit::ScrollStrategy::Bottom);
-            });
-        });
-        crate::log::trace_debug(format!(
-            "file_tree req-ftr18 startup immediate primed_bottom=true target_index={} last_index={} daily_dir={}",
-            target_index,
-            last_index,
-            daily_dir.display()
-        ));
-
-        let daily_dir_next_frame = daily_dir.clone();
-        cx.on_next_frame(window, move |this, window, cx| {
-            let next_frame_plan = this.file_tree.update(cx, |file_tree, cx| {
-                file_tree.apply_req_ftr18_startup_daily_folder_position(
-                    daily_dir_next_frame.as_path(),
-                    cx,
-                )
-            });
-
-            if let Some((target_index, _)) = next_frame_plan {
-                this.file_tree.update(cx, |file_tree, cx| {
-                    file_tree.tree_state.update(cx, |state, cx| {
-                        state.set_selected_index(Some(target_index), cx);
-                        state.scroll_to_item(target_index, gpui_kit::ScrollStrategy::Top);
-                    });
-                });
-            }
-
-            crate::log::trace_debug(format!(
-                "file_tree req-ftr18 startup next_frame_1 prepared={} daily_dir={}",
-                next_frame_plan.is_some(),
-                daily_dir_next_frame.display()
-            ));
-
-            cx.on_next_frame(window, move |this, _window, cx| {
-                let second_next_frame_plan = this.file_tree.update(cx, |file_tree, cx| {
-                    file_tree.apply_req_ftr18_startup_daily_folder_position(daily_dir.as_path(), cx)
-                });
-
-                if let Some((target_index, _)) = second_next_frame_plan {
-                    this.file_tree.update(cx, |file_tree, cx| {
-                        file_tree.tree_state.update(cx, |state, cx| {
-                            state.set_selected_index(Some(target_index), cx);
-                            state.scroll_to_item(target_index, gpui_kit::ScrollStrategy::Top);
-                        });
-                    });
-                }
-
-                crate::log::trace_debug(format!(
-                    "file_tree req-ftr18 startup next_frame_2 prepared={} daily_dir={}",
-                    second_next_frame_plan.is_some(),
-                    daily_dir.display()
-                ));
-            });
-        });
-
-        true
+        self.file_tree.update(cx, |tree, cx| {
+            tree.apply_req_ftr18_startup_daily_folder_position(daily_dir, cx)
+        })
     }
 
     pub(crate) fn handle_file_tree_initial_load_completed(
@@ -3545,6 +3548,10 @@ impl crate::app::Papyru2App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        window.refresh();
+        #[cfg(windows)]
+        schedule_startup_paint_fallback(window, cx);
+
         let Some(daily_dir) = req_boot_take_pending_startup_daily_dir_for_initial_load_completion(
             &mut self.pending_startup_daily_dir,
         ) else {
@@ -3556,8 +3563,7 @@ impl crate::app::Papyru2App {
         };
 
         let startup_position_started = std::time::Instant::now();
-        let prepared =
-            self.apply_req_ftr18_startup_daily_folder_positioning(daily_dir.clone(), window, cx);
+        let prepared = self.apply_req_ftr18_startup_daily_folder_positioning(&daily_dir, cx);
         crate::log::boot_profile_mark_timing(
             "startup.file_tree_startup_positioning",
             startup_position_started.elapsed(),

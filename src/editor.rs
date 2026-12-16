@@ -976,14 +976,17 @@ mod association_dispatch_tests {
     impl Fixture {
         fn new(cx: &mut TestAppContext, text: &str, line: u32, character: u32) -> Self {
             cx.update(gpui_kit::init);
-            let (window, editor) = cx.update(|cx| {
+            let opening = cx.update(|cx| {
                 gpui_kit::open_window(Default::default(), cx, |window, cx| {
                     cx.new(|cx| {
                         Papyru2Editor::new(window, Default::default(), Default::default(), cx)
                     })
                 })
-                .expect("test window")
             });
+            let (window, editor) = cx
+                .foreground_executor()
+                .block_test(opening)
+                .expect("test window");
             let transfers = Rc::new(Cell::new(0));
             let ups = Rc::new(Cell::new(0));
             let changes = Rc::new(Cell::new(0));

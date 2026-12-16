@@ -1122,8 +1122,7 @@ mod tests {
         use std::time::{Duration, Instant};
         use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, SW_HIDE,
-            ShowWindow, WM_CLOSE,
+            EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
         };
         use windows::core::BOOL;
 
@@ -1163,13 +1162,15 @@ mod tests {
             .join(root)
             .canonicalize()?;
         let log_path = stage.join("log/papyru2_boot_profile.log");
+        let runtime_path = stage.join("log/papyru2_runtime_profile.log");
         assert!(
-            !log_path.exists(),
+            !log_path.exists() && !runtime_path.exists(),
             "startup QA requires a fresh staging folder"
         );
         let mut child = std::process::Command::new(stage.join("bin/papyru2.exe"))
             .arg("--portable")
             .env("PAPYRU2_BOOT_PROFILE", "1")
+            .env("PAPYRU2_RUNTIME_PROFILE", "1")
             .current_dir(&stage)
             .creation_flags(0x0800_0000)
             .spawn()?;
@@ -1185,13 +1186,14 @@ mod tests {
                     LPARAM((&mut probe as *mut WindowProbe) as isize),
                 );
             }
-            if !probe.hwnd.is_invalid() {
-                unsafe {
-                    let _ = ShowWindow(probe.hwnd, SW_HIDE);
-                }
-            }
+            // Moving, hiding or capturing the window can change frame delivery.
+            // Wait for the application itself to paint a non-padding row.
             let log = fs::read_to_string(&log_path).unwrap_or_default();
-            if !probe.hwnd.is_invalid() && log.contains("file_tree.initial_load_total") {
+            let runtime = fs::read_to_string(&runtime_path).unwrap_or_default();
+            if !probe.hwnd.is_invalid()
+                && log.contains("file_tree.initial_load_total")
+                && runtime.contains("stage=file_tree.first_visible_row_painted")
+            {
                 break;
             }
             if let Some(status) = child.try_wait()? {
@@ -1200,7 +1202,7 @@ mod tests {
             if Instant::now() >= deadline {
                 child.kill()?;
                 child.wait()?;
-                bail!("startup timed out; log={log}");
+                bail!("startup timed out waiting for tree paint; log={log} runtime={runtime}");
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -1222,7 +1224,32 @@ mod tests {
         assert!(status.success(), "packaged app exit: {status}");
         let log = fs::read_to_string(&log_path)?;
         assert!(log.contains("startup.open_window") && log.contains("ok=true"));
-        println!("startup_pid={} native_window=true exit={status}", probe.pid);
+        let runtime = fs::read_to_string(&runtime_path)?;
+        let first_row = runtime
+            .lines()
+            .find(|line| line.contains("stage=file_tree.first_visible_row_painted"))
+            .context("no visible file-tree row was painted")?;
+        assert!(
+            first_row.contains("daily_folder=true"),
+            "unexpected first row: {first_row}"
+        );
+        let mut redraws = runtime
+            .lines()
+            .filter(|line| line.contains("stage=file_tree.startup_redraw"));
+        if let Some(redraw) = redraws.next() {
+            assert!(
+                redraw.contains("queued=true"),
+                "failed to queue startup paint: {redraw}"
+            );
+            assert!(
+                redraws.next().is_none(),
+                "startup requested multiple native paints"
+            );
+        }
+        println!(
+            "startup_pid={} native_window=true tree_painted=true exit={status}",
+            probe.pid
+        );
         for line in log.lines().filter(|line| {
             line.contains("single_instance")
                 || line.contains("first_render")

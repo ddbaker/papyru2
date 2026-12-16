@@ -706,7 +706,7 @@ mod horizontal_arrow_tests {
         initial_focus: FocusTarget,
         steps: &[(&str, FocusTarget, usize, u32, u32)],
     ) {
-        let (handle, inputs) = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::open_window(Default::default(), cx, |window, cx| {
                 cx.new(|cx| Inputs {
                     singleline: cx.new(|cx| SingleLineInput::new(window, Default::default(), cx)),
@@ -715,8 +715,11 @@ mod horizontal_arrow_tests {
                     }),
                 })
             })
-            .unwrap()
         });
+        let (handle, inputs) = cx
+            .foreground_executor()
+            .block_test(opening)
+            .expect("test window");
         cx.update_window(handle, |_, window, cx| {
             let inputs = inputs.read(cx);
             let singleline = inputs.singleline.clone();
