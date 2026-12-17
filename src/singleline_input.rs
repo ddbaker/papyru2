@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use chrono::Local;
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use gpui_kit::component::ActiveTheme as _;
@@ -79,6 +80,12 @@ impl SingleLineInput {
                         this.pending_programmatic_change_events = 0;
                     }
 
+                    if crate::log::req_runtime_profile_enabled() && !value.is_empty() {
+                        static CHANGED: std::sync::Once = std::sync::Once::new();
+                        CHANGED.call_once(|| {
+                            crate::log::runtime_profile_mark_detail("subject.first_edit", String::new());
+                        });
+                    }
                     this.last_value = value.clone();
                     this.last_cursor = cursor;
                     cx.emit(SingleLineEvent::ValueChanged {
@@ -295,6 +302,32 @@ impl Render for SingleLineInput {
             .bg(crate::app::req_colr_rgb_hex_to_hsla(background_rgb_hex))
             .text_color(crate::app::req_colr_rgb_hex_to_hsla(foreground_rgb_hex))
             .on_key_down(cx.listener(Self::on_key_down))
+            .when(crate::log::req_runtime_profile_enabled(), |row| {
+                // Observe the next paint without asking for one. A forced frame can
+                // hide a lost wakeup in the Windows display scheduler.
+                let input = self.sl_input_state.clone();
+                row.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, cx| {
+                            static PAINTED: std::sync::Once = std::sync::Once::new();
+                            if !PAINTED.is_completed()
+                                && bounds.intersects(&window.content_mask().bounds)
+                                && input.read(cx).text().len_chars() > 0
+                            {
+                                PAINTED.call_once(|| {
+                                    crate::log::runtime_profile_mark_detail(
+                                        "subject.first_edit_painted",
+                                        String::new(),
+                                    );
+                                });
+                            }
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+            })
             .child(
                 crate::app::apply_req_editor_shared_text_size(
                     Input::new(&self.sl_input_state)

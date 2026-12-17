@@ -1458,33 +1458,6 @@ impl FileTreeView {
     }
 }
 
-#[cfg(windows)]
-fn schedule_startup_paint_fallback(window: &mut Window, cx: &App) {
-    // GPUI Fast 0.1.23 can miss the first Windows frame after an async load.
-    // Allow its 30 Hz inactive frame interval to pass. A normal frame cancels
-    // the fallback, so a healthy window never receives an extra native paint.
-    let delay = cx
-        .background_executor()
-        .timer(std::time::Duration::from_millis(50));
-    let fallback = window.spawn(cx, async move |cx| {
-        delay.await;
-        let _ = cx.update(|window, _| {
-            if let Some(hwnd) = crate::app::window_hwnd(window) {
-                // SAFETY: The live window owns this HWND. Queue WM_PAINT
-                // without synchronously re-entering GPUI or erasing the background.
-                let queued = unsafe {
-                    windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false)
-                };
-                crate::log::runtime_profile_mark_detail(
-                    "file_tree.startup_redraw",
-                    format!("queued={}", queued.as_bool()),
-                );
-            }
-        });
-    });
-    window.on_next_frame(move |_, _| drop(fallback));
-}
-
 // A virtual list can build a row just to measure it. Only count a paint inside
 // the viewport, after the full scan, and never count scroll padding.
 fn profile_first_tree_row(row: Div, index: usize, item_id: &str, day: Option<&Path>) -> Div {
@@ -3549,8 +3522,6 @@ impl crate::app::Papyru2App {
         cx: &mut Context<Self>,
     ) {
         window.refresh();
-        #[cfg(windows)]
-        schedule_startup_paint_fallback(window, cx);
 
         let Some(daily_dir) = req_boot_take_pending_startup_daily_dir_for_initial_load_completion(
             &mut self.pending_startup_daily_dir,

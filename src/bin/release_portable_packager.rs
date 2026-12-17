@@ -1122,7 +1122,7 @@ mod tests {
         use std::time::{Duration, Instant};
         use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+            EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, WM_CHAR, WM_CLOSE,
         };
         use windows::core::BOOL;
 
@@ -1206,6 +1206,22 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        // Target only the isolated portable child. WM_CHAR takes the same text
+        // input path as a translated printable key without stealing desktop focus.
+        unsafe {
+            PostMessageW(Some(probe.hwnd), WM_CHAR, WPARAM(b'p' as usize), LPARAM(1))?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let before_close = loop {
+            let profile = fs::read_to_string(&runtime_path).unwrap_or_default();
+            if profile.contains("stage=subject.first_edit_painted") || Instant::now() >= deadline {
+                break profile;
+            }
+            if let Some(status) = child.try_wait()? {
+                bail!("packaged app exited during subject input: {status}");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
         unsafe {
             PostMessageW(Some(probe.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))?;
         }
@@ -1222,6 +1238,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         };
         assert!(status.success(), "packaged app exit: {status}");
+        assert!(
+            before_close
+                .lines()
+                .any(|line| line.ends_with("stage=subject.first_edit")),
+            "subject did not receive the startup character"
+        );
+        assert!(
+            before_close.contains("stage=subject.first_edit_painted"),
+            "subject received the startup character but no visible paint followed"
+        );
         let log = fs::read_to_string(&log_path)?;
         assert!(log.contains("startup.open_window") && log.contains("ok=true"));
         let runtime = fs::read_to_string(&runtime_path)?;
@@ -1233,21 +1259,8 @@ mod tests {
             first_row.contains("daily_folder=true"),
             "unexpected first row: {first_row}"
         );
-        let mut redraws = runtime
-            .lines()
-            .filter(|line| line.contains("stage=file_tree.startup_redraw"));
-        if let Some(redraw) = redraws.next() {
-            assert!(
-                redraw.contains("queued=true"),
-                "failed to queue startup paint: {redraw}"
-            );
-            assert!(
-                redraws.next().is_none(),
-                "startup requested multiple native paints"
-            );
-        }
         println!(
-            "startup_pid={} native_window=true tree_painted=true exit={status}",
+            "startup_pid={} native_window=true tree_painted=true subject_painted=true exit={status}",
             probe.pid
         );
         for line in log.lines().filter(|line| {

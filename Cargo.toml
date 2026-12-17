@@ -45,5 +45,10 @@ zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 gpui-kit = { version = "~1.0", default-features = false, features = ["test-support"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+
+# GPUI Fast 0.1.23 can lose Windows frame requests during startup.
+# Remove this backport once the published backend includes longbridge/gpui-fast#268.
+[patch.crates-io]
+gpui-fast-windows = { path = "vendor/gpui-fast-windows" }

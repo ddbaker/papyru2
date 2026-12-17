@@ -946,7 +946,7 @@ fn startup_window_position_expected_bounds_for_close_save(
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn window_hwnd(window: &Window) -> Option<HWND> {
+fn window_hwnd(window: &Window) -> Option<HWND> {
     let handle = <Window as HasWindowHandle>::window_handle(window).ok()?;
 
     match handle.as_raw() {
