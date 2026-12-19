@@ -1068,7 +1068,27 @@ pub fn create_new_text_file(request: &CreateFileRequest) -> io::Result<PathBuf> 
             .write(true)
             .open(&path)
         {
-            Ok(_) => return Ok(path),
+            Ok(file) => {
+                // create_new has already created the empty file exclusively. On
+                // Windows the last handle close can block for hundreds of ms.
+                // Keep both the caller and the FIFO worker free for the next key.
+                #[cfg(windows)]
+                smol::unblock(move || {
+                    let started = crate::gui_profile::enabled().then(Instant::now);
+                    drop(file);
+                    if let Some(started) = started {
+                        crate::log::runtime_profile_mark_timing(
+                            "file.create_handle_closed",
+                            started.elapsed(),
+                            String::new(),
+                        );
+                    }
+                })
+                .detach();
+                #[cfg(not(windows))]
+                drop(file);
+                return Ok(path);
+            }
             Err(error) if is_retryable_name_conflict_error(&error) => {
                 suffix += 1;
                 continue;
@@ -1640,7 +1660,9 @@ impl crate::app::Papyru2App {
                 );
 
                 self.editor.update(cx, |editor, cx| {
-                    let _ = editor.open_file(path.clone(), window, cx);
+                    // This path was just created with create_new. Reopening it
+                    // here can wait on the same handle close we moved off-thread.
+                    editor.install_file_content(&path, String::new(), window, cx);
                 });
                 self.on_spellchecker_document_replaced(cx);
 
@@ -2258,6 +2280,16 @@ mod tests {
 
         let daily = daily_directory(root.as_path(), fixed_now());
         assert!(path.starts_with(daily));
+        assert!(fs::read(&path).expect("read newly created note").is_empty());
+        let renamed = rename_text_file(&RenameFileRequest {
+            current_path: path,
+            user_document_dir: root.clone(),
+            singleline_value: "abcd".to_string(),
+            now: fixed_now(),
+        })
+        .expect("rename immediately after creation");
+        assert!(renamed.ends_with("abcd.txt"));
+        assert!(fs::read(renamed).expect("read renamed note").is_empty());
         remove_temp_root(root.as_path());
     }
 

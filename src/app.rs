@@ -1,8 +1,4 @@
-use std::{
-    borrow::Cow,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::{borrow::Cow, path::PathBuf, time::Instant};
 
 use gpui_kit::component::{
     resizable::{ResizablePanelEvent, ResizableState, h_resizable, resizable_panel},
@@ -13,7 +9,7 @@ use gpui_kit::*;
 use crate::editor::Papyru2Editor;
 use crate::file_tree::{FileTreeEvent, FileTreeView, FileTreeWatcherRefreshState};
 use crate::top_bars::{SHARED_INTER_PANEL_SPACING_PX, TopBars};
-use crate::window_position::StartupWindowPositionGuard;
+use crate::window_position::{StartupWindowPositionGuard, WindowPositionWriter};
 
 pub(crate) use crate::log::trace_debug;
 
@@ -857,6 +853,7 @@ pub struct Papyru2App {
     pub(crate) split_left_panel_size: Pixels,
     pub(crate) last_window_width: Pixels,
     pub(crate) startup_window_position_guard: StartupWindowPositionGuard,
+    pub(crate) window_position_writer: Option<WindowPositionWriter>,
     pub(crate) layout_split_subscription: Subscription,
     pub(crate) file_workflow: crate::file_update_handler::SinglelineCreateFileWorkflow,
     pub(crate) editor_autosave: crate::file_update_handler::EditorAutoSaveCoordinator,
@@ -966,9 +963,14 @@ impl Papyru2App {
         }
     }
 
+    fn queue_window_position_save(&self, window: &Window, cx: &App) {
+        if let Some(writer) = &self.window_position_writer {
+            writer.schedule(self.capture_window_position_state(window, cx));
+        }
+    }
+
     fn subscribe_layout_split_state(
         layout_split_state: &Entity<ResizableState>,
-        splitter_resize_save_path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Subscription {
@@ -997,39 +999,16 @@ impl Papyru2App {
                         f32::from(next_left_panel_size)
                     ));
 
-                    let state = this.capture_window_position_state(window, cx);
-                    trace_debug(format!(
-                        "window_position splitter resize save path={} {}",
-                        splitter_resize_save_path.display(),
-                        window_position_state_trace(&state)
-                    ));
-                    if let Err(error) = crate::window_position::save_window_position_atomic(
-                        splitter_resize_save_path.as_path(),
-                        &state,
-                    ) {
-                        trace_debug(format!(
-                            "window_position splitter resize save failed path={} error={error}",
-                            splitter_resize_save_path.display()
-                        ));
-                    }
+                    this.queue_window_position_save(window, cx);
                 }
             },
         )
     }
 
-    fn reset_layout_split_state(
-        &mut self,
-        window: &mut Window,
-        splitter_resize_save_path: PathBuf,
-        cx: &mut Context<Self>,
-    ) {
+    fn reset_layout_split_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let new_layout_split_state = cx.new(|_| ResizableState::default());
-        self.layout_split_subscription = Self::subscribe_layout_split_state(
-            &new_layout_split_state,
-            splitter_resize_save_path,
-            window,
-            cx,
-        );
+        self.layout_split_subscription =
+            Self::subscribe_layout_split_state(&new_layout_split_state, window, cx);
         self.layout_split_state = new_layout_split_state.clone();
         let split_left_panel_size = self.split_left_panel_size;
         self.top_bars.update(cx, |top_bars, _| {
@@ -1175,10 +1154,6 @@ impl Papyru2App {
 
         let window_position_path =
             app_paths.config_file_path(crate::window_position::WINDOW_POSITION_FILE_NAME);
-        let mut last_debounced_save = None::<Instant>;
-        let debounced_save_path = window_position_path.clone();
-        let splitter_resize_save_path = window_position_path.clone();
-        let observe_splitter_resize_save_path = window_position_path.clone();
         if restored_window_bounds.is_some() {
             // Complete placement in the opening update, even if no move or resize event fires.
             cx.defer_in(window, |this, window, _| {
@@ -1186,12 +1161,8 @@ impl Papyru2App {
             });
         }
 
-        let layout_split_subscription = Self::subscribe_layout_split_state(
-            &layout_split_state,
-            splitter_resize_save_path,
-            window,
-            cx,
-        );
+        let layout_split_subscription =
+            Self::subscribe_layout_split_state(&layout_split_state, window, cx);
 
         crate::file_update_handler::spawn_editor_autosave_worker(
             editor_autosave.clone(),
@@ -1433,11 +1404,7 @@ impl Papyru2App {
                     f32::from(current_width),
                     f32::from(this.split_left_panel_size)
                 ));
-                this.reset_layout_split_state(
-                    window,
-                    observe_splitter_resize_save_path.clone(),
-                    cx,
-                );
+                this.reset_layout_split_state(window, cx);
             }
             this.last_window_width = current_width;
 
@@ -1448,25 +1415,7 @@ impl Papyru2App {
                 return;
             }
 
-            let now = Instant::now();
-            if last_debounced_save.is_some_and(|last| now.duration_since(last) < Duration::from_secs(1)) {
-                return;
-            }
-            last_debounced_save = Some(now);
-            let state = this.capture_window_position_state(window, cx);
-            trace_debug(format!(
-                "window_position debounced save path={} {}",
-                debounced_save_path.display(),
-                window_position_state_trace(&state)
-            ));
-            if let Err(error) = crate::window_position::save_window_position_atomic(
-                debounced_save_path.as_path(),
-                &state,
-            ) {
-                trace_debug(format!(
-                    "window_position debounced save failed error={error}"
-                ));
-            }
+            this.queue_window_position_save(window, cx);
         }));
 
         file_workflow.reset_startup_to_neutral();
@@ -1496,6 +1445,7 @@ impl Papyru2App {
                 .map(|bounds| bounds.get_bounds().size.width)
                 .unwrap_or_else(|| current_window_width(window)),
             startup_window_position_guard: StartupWindowPositionGuard::new(restored_window_bounds),
+            window_position_writer: Some(WindowPositionWriter::new(window_position_path)),
             layout_split_subscription,
             file_workflow,
             editor_autosave,
@@ -3313,9 +3263,11 @@ pub fn run() {
 
                         cx.update_entity(&close_view, |app, _cx| {
                             app.stop_spellchecker_for_shutdown();
+                            if let Some(writer) = app.window_position_writer.take() {
+                                writer.stop();
+                            }
                         });
 
-                        crate::gui_profile::window_geometry(crate::gui_profile::WINDOW_CLOSE, window);
                         let state = cx.update_entity(&close_view, |app, cx| {
                             app.capture_window_position_state(window, cx)
                         });
@@ -3333,6 +3285,8 @@ pub fn run() {
                                 close_save_path.display()
                             ));
                         }
+                        // Flush profiling only after the final atomic save has been timed.
+                        crate::gui_profile::window_geometry(crate::gui_profile::WINDOW_CLOSE, window);
                         true
                     });
 

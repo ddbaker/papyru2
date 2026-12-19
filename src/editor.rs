@@ -838,6 +838,17 @@ impl Papyru2Editor {
             content.len()
         ));
 
+        self.install_file_content(&path, content, window, cx);
+        true
+    }
+
+    pub(crate) fn install_file_content(
+        &mut self,
+        path: &std::path::Path,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let language = path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -860,7 +871,6 @@ impl Papyru2Editor {
         });
 
         self.last_value = content;
-        true
     }
 
     pub fn set_current_editing_file_path(&mut self, path: Option<PathBuf>) {

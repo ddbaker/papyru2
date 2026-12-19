@@ -380,12 +380,15 @@ fn evaluate(
     if saves < 2 || skips < 2 {
         failures.push("Expected two autosaves and two unchanged-tree refreshes".to_owned());
     }
+    for (metric, ms) in [("File creation", create), ("Subject paint", subject)] {
+        if ms >= 250 {
+            failures.push(format!("{metric} took {ms} ms, expected under 250 ms"));
+        }
+    }
     for (metric, value, limit_ms) in [
         ("First editor paint", Duration::from_millis(paint), 3000),
         ("Full tree", Duration::from_millis(tree), 20000),
         ("Restart tree", Duration::from_millis(restart), 20000),
-        ("File creation", Duration::from_millis(create), 500),
-        ("Subject paint", Duration::from_millis(subject), 500),
         ("Editor paint", Duration::from_micros(edit), 175),
         ("Cursor paint", Duration::from_micros(cursor), 175),
         ("UI delay", Duration::from_micros(delay), 175),
@@ -453,6 +456,11 @@ stage=window.close x=256 y=250 width=777 height=488";
         )
     };
     check(&first)?;
+    check(
+        &first
+            .replace("epoch_ms=905", "epoch_ms=1149")
+            .replace("epoch_ms=910", "epoch_ms=1149"),
+    )?;
     let skip =
         "stage=file_tree.watcher_refresh_apply apply_skipped=true reason=unchanged_structure\n";
     let duplicate = first.replacen(skip, "", 1).replace(skip, &skip.repeat(2));
@@ -472,7 +480,8 @@ stage=window.close x=256 y=250 width=777 height=488";
         ("file_count=5000", "file_count=5001"),
         ("max_us=1000", "max_us=200000"),
         ("epoch_ms=300", "epoch_ms=4000"),
-        ("epoch_ms=905", "epoch_ms=1550"),
+        ("epoch_ms=905", "epoch_ms=1150"),
+        ("epoch_ms=910", "epoch_ms=1150"),
         ("file_count=5000", "file_count=5"),
         ("apply_skipped=true", "apply_skipped=false"),
         ("apply_skipped=false", "apply_skipped=true"),

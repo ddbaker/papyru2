@@ -48,12 +48,16 @@ Each run creates a fresh `PAPYRU2_HOME` under `target-codex/gui-runs`. A Windows
 | --- | --- | ---: |
 | First editor paint | Process launch to the first visible editor paint callback | 3 s |
 | Full tree | Process launch to the first visible non-padding row after the full scan, on each launch | 20 s |
-| Create file | First subject change to successful file creation | 500 ms |
-| Show title | First subject change to visible subject paint | 500 ms |
+| Create file | First subject change to successful exclusive creation of the empty file | < 250 ms |
+| Show title | First subject change to visible subject paint | < 250 ms |
 | Editor change | User buffer change to the next visible editor paint | 175 ms |
 | Cursor movement | Left or right action to a visible editor paint with a changed cursor position | 175 ms |
 | UI delay | Extra time beyond a 50 ms foreground timer while editing, reported as one-second maxima | 175 ms |
 
-These are local regression budgets. The 175 ms limit targets [the 180–240 ms stalls previously observed when unchanged trees were rebuilt](../_spec/editor_autosave_lag_mitigation_plan_2026-04-26.md). Retain the cold run and compare it with a warm run if the first scan is slow. A GPUI paint callback measures application rendering. The interval excludes keyboard hardware, input queues before dispatch and monitor presentation. The timer can also detect OS scheduling delays. Computer Use sends individual keys with pauses between actions. This measures distinct edits and cursor moves across autosave cycles. It does not simulate sustained fast typing. Inspect the autosave, watcher and input timestamps together before attributing a delay to the application.
+On Windows, the worker creates the file before reporting success. The empty file handle closes in the background. Compare `file.create_handle_closed` in the runtime log with the creation and subject paint times. The handle close is timed separately and can finish after the first paint.
+
+See the [Windows performance investigation](new_note_creation_performance.md) for the timing evidence and changes. If a foreground delay coincides with a move or resize, compare the timestamps with `window.save` in the session logs. The final save completes before the close event is recorded.
+
+These are local regression budgets. The 175 ms limit targets the 180–240 ms stalls previously observed when unchanged trees were rebuilt. The original investigation is in the local project notes at `_spec/editor_autosave_lag_mitigation_plan_2026-04-26.md`. Retain the cold run and compare it with a warm run if the first scan is slow. A GPUI paint callback measures application rendering. The interval excludes keyboard hardware, input queues before dispatch and monitor presentation. The timer can also detect OS scheduling delays. Computer Use sends individual keys with pauses between actions. This measures distinct edits and cursor moves across autosave cycles. It does not simulate sustained fast typing. Inspect the autosave, watcher and input timestamps together before attributing a delay to the application.
 
 The placement check compares the original 900 × 550 client area at (128, 140), the live bounds before close, `conf/window_position.toml`, and the actual reopened bounds. It requires both a move and a resize of at least 20 logical pixels and allows 2 pixels of rounding. The test requires six edit paints, six cursor paints and at least ten one-second UI samples. It also checks scheduled autosaves, the exact saved text and a restart scan with one extra file and no directory read errors.

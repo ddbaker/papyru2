@@ -322,10 +322,82 @@ pub fn load_window_position(path: &Path) -> io::Result<Option<WindowPositionStat
     Ok(Some(state))
 }
 
+/// The UI captures geometry. A single worker owns the atomic writes, which
+/// share a temporary path and can take hundreds of milliseconds on Windows.
+pub(crate) struct WindowPositionWriter {
+    updates: std::sync::mpsc::Sender<WindowPositionState>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+impl WindowPositionWriter {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self::start(std::time::Duration::from_secs(1), move |state| {
+            if let Err(error) = save_window_position_atomic(&path, &state) {
+                crate::log::trace_debug(format!(
+                    "window_position background save failed path={} error={error}",
+                    path.display()
+                ));
+            }
+        })
+    }
+
+    fn start(
+        quiet_period: std::time::Duration,
+        mut save: impl FnMut(WindowPositionState) + Send + 'static,
+    ) -> Self {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+
+        let (updates, receiver) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            while let Ok(mut latest) = receiver.recv() {
+                loop {
+                    match receiver.recv_timeout(quiet_period) {
+                        Ok(next) => latest = next,
+                        Err(RecvTimeoutError::Timeout) => break,
+                        // The close handler has a newer, live snapshot.
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                save(latest);
+            }
+        });
+        Self { updates, worker }
+    }
+
+    pub(crate) fn schedule(&self, state: WindowPositionState) {
+        if self.updates.send(state).is_err() {
+            crate::log::trace_debug("window_position writer unavailable");
+        }
+    }
+
+    /// Cancel pending updates and wait for any write already in progress.
+    /// Only then can the close handler safely replace the same TOML file.
+    pub(crate) fn stop(self) {
+        drop(self.updates);
+        if self.worker.join().is_err() {
+            crate::log::trace_debug("window_position writer panicked");
+        }
+    }
+}
+
 pub fn save_window_position_atomic(path: &Path, state: &WindowPositionState) -> io::Result<()> {
     let serialized = toml::to_string_pretty(state)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-    write_atomic(path, serialized.as_bytes())
+    let started = crate::gui_profile::enabled().then(std::time::Instant::now);
+    let result = write_atomic(path, serialized.as_bytes());
+    if let Some(started) = started {
+        crate::log::runtime_profile_mark_timing(
+            "window.save",
+            started.elapsed(),
+            format!(
+                "ok={} width={} height={}",
+                result.is_ok(),
+                state.width,
+                state.height
+            ),
+        );
+    }
+    result
 }
 
 pub fn resolve_startup_window_bounds(
@@ -660,6 +732,105 @@ mod tests {
             point(px(299.0), px(-1458.0)),
             size(px(1280.0), px(845.0)),
         ))
+    }
+
+    #[test]
+    fn win_test31_close_cancels_pending_window_and_splitter_saves() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel();
+        let writer = WindowPositionWriter::start(Duration::from_secs(60), move |state| {
+            tx.send(state).unwrap();
+        });
+        for bounds in [saved_bounds(), mismatched_bounds()] {
+            writer.schedule(WindowPositionState::from_window_bounds(
+                bounds, None, None, None,
+            ));
+        }
+        writer.stop();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn win_test32_close_waits_for_in_flight_save_and_drops_older_updates() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (started, observe) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (finished, saved) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let writer = WindowPositionWriter::start(Duration::from_millis(10), move |state| {
+            started.send(()).unwrap();
+            resume.recv_timeout(timeout).unwrap();
+            finished.send(state).unwrap();
+        });
+        let first = WindowPositionState::from_window_bounds(saved_bounds(), None, None, None);
+        writer.schedule(first.clone());
+        observe
+            .recv_timeout(timeout)
+            .expect("background write started");
+
+        // A slow write cannot prevent the UI from queuing another resize.
+        writer.schedule(WindowPositionState::from_window_bounds(
+            mismatched_bounds(),
+            None,
+            None,
+            None,
+        ));
+        let (closed, closing) = mpsc::channel();
+        let close = std::thread::spawn(move || {
+            writer.stop();
+            closed.send(()).unwrap();
+        });
+        assert_eq!(
+            closing.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        release.send(()).unwrap();
+        closing.recv_timeout(timeout).expect("close completed");
+        close.join().unwrap();
+        assert_eq!(saved.into_iter().collect::<Vec<_>>(), vec![first]);
+    }
+
+    #[test]
+    fn win_test33_newest_bounds_and_splitter_win_after_a_slow_save() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let mut first = true;
+        let writer = WindowPositionWriter::start(Duration::from_millis(10), move |state| {
+            tx.send(state).unwrap();
+            if first {
+                first = false;
+                resume.recv_timeout(timeout).unwrap();
+            }
+        });
+        let initial = WindowPositionState::from_window_bounds(saved_bounds(), None, None, None);
+        let resized =
+            WindowPositionState::from_window_bounds(mismatched_bounds(), None, None, None);
+        let latest = resized.clone().with_splitter_sizes(&[px(390.), px(890.)]);
+        writer.schedule(initial.clone());
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), initial);
+
+        // Queue both snapshots before letting the first write complete. This
+        // makes the test independent of how fast the input thread runs.
+        writer.schedule(resized);
+        writer.schedule(latest.clone());
+        release.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), latest);
+        writer.stop();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 
     #[test]
