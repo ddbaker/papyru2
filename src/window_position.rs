@@ -33,7 +33,7 @@ pub struct WindowPositionState {
 }
 
 impl WindowPositionState {
-    pub fn from_window(window: &Window, cx: &App) -> Self {
+    fn from_window(window: &Window, cx: &App, guard: &StartupWindowPositionGuard) -> Self {
         let display = window.display(cx);
         let monitor_id = display.as_ref().map(|display| u64::from(display.id()));
         let monitor_uuid = display
@@ -42,7 +42,7 @@ impl WindowPositionState {
             .map(|uuid| uuid.to_string());
 
         Self::from_window_bounds(
-            window.window_bounds(),
+            guard.bounds_for_save(window.window_bounds()),
             monitor_id,
             monitor_uuid,
             Some(window.scale_factor()),
@@ -97,6 +97,136 @@ impl WindowPositionState {
         );
         Some(window_bounds_from_parts(self.window_mode, restore_bounds))
     }
+}
+
+/// Only guard placement while GPUI is opening the window. An already correctly
+/// placed window may never send a bounds notification before the first user drag.
+#[derive(Debug, Default)]
+pub(crate) struct StartupWindowPositionGuard {
+    expected: Option<WindowBounds>,
+}
+
+impl StartupWindowPositionGuard {
+    pub(crate) fn new(expected: Option<WindowBounds>) -> Self {
+        Self { expected }
+    }
+
+    pub(crate) fn observe(&mut self, observed: WindowBounds) -> bool {
+        let Some(expected) = self.expected else {
+            return true;
+        };
+        if !window_bounds_within_tolerance(observed, expected) {
+            return false;
+        }
+
+        self.expected = None;
+        true
+    }
+
+    fn bounds_for_save(&self, observed: WindowBounds) -> WindowBounds {
+        self.expected.unwrap_or(observed)
+    }
+
+    fn finish(&mut self, observed: WindowBounds) -> Option<WindowBounds> {
+        self.expected
+            .take()
+            .filter(|expected| !window_bounds_within_tolerance(observed, *expected))
+    }
+
+    pub(crate) fn finish_startup(&mut self, window: &Window) {
+        let observed = window.window_bounds();
+        if let Some(expected) = self.finish(observed) {
+            crate::log::trace_debug(format!(
+                "window_position startup mismatch observed={observed:?} expected={expected:?}"
+            ));
+            #[cfg(target_os = "windows")]
+            correct_windows_placement(window, observed, expected);
+        }
+    }
+}
+
+fn window_bounds_within_tolerance(lhs: WindowBounds, rhs: WindowBounds) -> bool {
+    if mode_from_window_bounds(lhs) != mode_from_window_bounds(rhs) {
+        return false;
+    }
+
+    let lhs = lhs.get_bounds();
+    let rhs = rhs.get_bounds();
+    let tolerance = px(2.0);
+    (lhs.origin.x - rhs.origin.x).abs() <= tolerance
+        && (lhs.origin.y - rhs.origin.y).abs() <= tolerance
+        && (lhs.size.width - rhs.size.width).abs() <= tolerance
+        && (lhs.size.height - rhs.size.height).abs() <= tolerance
+}
+
+#[cfg(target_os = "windows")]
+fn corrected_outer_rect(
+    outer: windows::Win32::Foundation::RECT,
+    observed: Bounds<Pixels>,
+    expected: Bounds<Pixels>,
+    scale: f32,
+) -> (i32, i32, i32, i32) {
+    // GPUI reports the client bounds. Translate the current outer rectangle by
+    // the measured difference so the asymmetric title bar and frame stay intact.
+    let delta = |target: Pixels, current: Pixels| {
+        (f32::from(target) * scale).round() as i32 - (f32::from(current) * scale).round() as i32
+    };
+    (
+        outer.left + delta(expected.origin.x, observed.origin.x),
+        outer.top + delta(expected.origin.y, observed.origin.y),
+        outer.right - outer.left + delta(expected.size.width, observed.size.width),
+        outer.bottom - outer.top + delta(expected.size.height, observed.size.height),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn correct_windows_placement(window: &Window, observed: WindowBounds, expected: WindowBounds) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::{
+        Foundation::{HWND, RECT},
+        UI::WindowsAndMessaging::{
+            GetWindowRect, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos,
+        },
+    };
+
+    // Maximized and fullscreen bounds describe the restore rectangle, not
+    // the visible frame. GPUI owns those mode transitions.
+    let (WindowBounds::Windowed(observed), WindowBounds::Windowed(expected)) = (observed, expected)
+    else {
+        return;
+    };
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        crate::log::trace_debug("window_position startup native apply skipped reason=no_hwnd");
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as _);
+    let mut outer = RECT::default();
+    // SAFETY: the HWND belongs to the live GPUI window on this UI thread.
+    if let Err(error) = unsafe { GetWindowRect(hwnd, &mut outer) } {
+        crate::log::trace_debug(format!(
+            "window_position startup GetWindowRect failed error={error}"
+        ));
+        return;
+    }
+    let (left, top, width, height) =
+        corrected_outer_rect(outer, observed, expected, window.scale_factor());
+    let result = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            left,
+            top,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
+        )
+    };
+    crate::log::trace_debug(format!(
+        "window_position startup native apply left={left} top={top} width={width} height={height} result={result:?}"
+    ));
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -508,7 +638,8 @@ impl crate::app::Papyru2App {
                 actual_splitter_sizes
             ));
         }
-        WindowPositionState::from_window(window, cx).with_splitter_sizes(&splitter_sizes)
+        WindowPositionState::from_window(window, cx, &self.startup_window_position_guard)
+            .with_splitter_sizes(&splitter_sizes)
     }
 }
 
@@ -516,6 +647,125 @@ impl crate::app::Papyru2App {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn saved_bounds() -> WindowBounds {
+        WindowBounds::Windowed(bounds(
+            point(px(997.0), px(-519.0)),
+            size(px(871.0), px(432.0)),
+        ))
+    }
+
+    fn mismatched_bounds() -> WindowBounds {
+        WindowBounds::Windowed(bounds(
+            point(px(299.0), px(-1458.0)),
+            size(px(1280.0), px(845.0)),
+        ))
+    }
+
+    #[test]
+    fn win_test24_req_win20_startup_guard_skips_mismatched_first_observation() {
+        let mut guard = StartupWindowPositionGuard::new(Some(saved_bounds()));
+
+        assert!(!guard.observe(mismatched_bounds()));
+        assert_eq!(guard.finish(mismatched_bounds()), Some(saved_bounds()));
+    }
+
+    #[test]
+    fn win_test25_req_win20_startup_guard_clears_once_bounds_match() {
+        let mut guard = StartupWindowPositionGuard::new(Some(saved_bounds()));
+
+        assert!(guard.observe(saved_bounds()));
+        assert_eq!(guard.finish(mismatched_bounds()), None);
+        assert_eq!(
+            guard.bounds_for_save(mismatched_bounds()),
+            mismatched_bounds()
+        );
+    }
+
+    #[test]
+    fn win_test26_req_win20_close_save_preserves_bounds_during_unstable_startup() {
+        let guard = StartupWindowPositionGuard::new(Some(saved_bounds()));
+        let state = WindowPositionState::from_window_bounds(
+            guard.bounds_for_save(mismatched_bounds()),
+            Some(1),
+            None,
+            Some(1.0),
+        )
+        .with_splitter_sizes(&[px(218.0), px(637.0)]);
+
+        assert_eq!(state.to_window_bounds(), Some(saved_bounds()));
+        assert_eq!(state.monitor_id, Some(1));
+        assert_eq!(state.splitter_left_size(), Some(218.0));
+    }
+
+    #[test]
+    fn win_test27_first_move_after_silent_startup_is_saved_on_immediate_close() {
+        let mut guard = StartupWindowPositionGuard::new(Some(saved_bounds()));
+        // No bounds event between open and the first drag.
+        assert_eq!(guard.finish(saved_bounds()), None);
+
+        let mut moved = saved_bounds().get_bounds();
+        moved.origin.x += px(12.0);
+        let moved = WindowBounds::Windowed(moved);
+        assert_eq!(guard.bounds_for_save(moved), moved);
+        assert!(guard.observe(moved));
+    }
+
+    #[test]
+    fn win_test28_startup_offset_does_not_override_later_move_resize_or_mode_change() {
+        let mut guard = StartupWindowPositionGuard::new(Some(saved_bounds()));
+        let mut shifted = saved_bounds().get_bounds();
+        shifted.origin.y += px(12.0);
+        let shifted = WindowBounds::Windowed(shifted);
+        assert!(!guard.observe(shifted));
+        assert_eq!(guard.finish(shifted), Some(saved_bounds()));
+
+        // Even if the correction produced no matching event, user changes win.
+        let changed = mismatched_bounds();
+        assert!(guard.observe(changed));
+        assert_eq!(guard.bounds_for_save(changed), changed);
+        let maximized = WindowBounds::Maximized(changed.get_bounds());
+        assert_eq!(guard.bounds_for_save(maximized), maximized);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn win_test29_native_correction_keeps_the_title_bar_above_the_client_area() {
+        use windows::Win32::Foundation::RECT;
+
+        // A 31 px title bar and 8 px bottom frame put the client at (108, 143).
+        let outer = RECT {
+            left: 100,
+            top: 112,
+            right: 936,
+            bottom: 661,
+        };
+        let observed = bounds(point(px(108.0), px(143.0)), size(px(820.0), px(510.0)));
+        let expected = bounds(point(px(108.0), px(131.0)), observed.size);
+        assert_eq!(
+            corrected_outer_rect(outer, observed, expected, 1.0),
+            (100, 100, 836, 549)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn win_test30_native_correction_scales_negative_coordinates_and_size() {
+        use windows::Win32::Foundation::RECT;
+
+        let outer = RECT {
+            left: 135,
+            top: 105,
+            right: 1365,
+            bottom: 915,
+        };
+        let observed = bounds(point(px(100.0), px(100.0)), size(px(800.0), px(500.0)));
+        let expected = bounds(point(px(-900.0), px(-600.0)), size(px(750.0), px(400.0)));
+        assert_eq!(
+            corrected_outer_rect(outer, observed, expected, 1.5),
+            (-1365, -945, 1155, 660)
+        );
+    }
 
     fn new_temp_root(name: &str) -> PathBuf {
         let mut path = std::env::temp_dir();

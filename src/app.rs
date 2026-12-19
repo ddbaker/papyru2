@@ -1,8 +1,6 @@
 use std::{
     borrow::Cow,
-    cell::RefCell,
     path::PathBuf,
-    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -12,19 +10,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-#[cfg(target_os = "windows")]
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-#[cfg(target_os = "windows")]
-use windows::Win32::{
-    Foundation::{HWND, RECT},
-    UI::WindowsAndMessaging::{
-        GetClientRect, GetWindowRect, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos,
-    },
-};
-
 use crate::editor::Papyru2Editor;
 use crate::file_tree::{FileTreeEvent, FileTreeView, FileTreeWatcherRefreshState};
 use crate::top_bars::{SHARED_INTER_PANEL_SPACING_PX, TopBars};
+use crate::window_position::StartupWindowPositionGuard;
 
 pub(crate) use crate::log::trace_debug;
 
@@ -859,175 +848,6 @@ fn window_position_state_trace(state: &crate::window_position::WindowPositionSta
     )
 }
 
-const STARTUP_WINDOW_POSITION_CORRECTION_ATTEMPTS: u8 = 3;
-const STARTUP_WINDOW_POSITION_TOLERANCE_PX: f32 = 2.0;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct StartupWindowPositionGuard {
-    expected_bounds: WindowBounds,
-    correction_attempts_remaining: u8,
-}
-
-fn startup_window_position_guard(
-    expected_bounds: Option<WindowBounds>,
-) -> Option<StartupWindowPositionGuard> {
-    expected_bounds.map(|expected_bounds| StartupWindowPositionGuard {
-        expected_bounds,
-        correction_attempts_remaining: STARTUP_WINDOW_POSITION_CORRECTION_ATTEMPTS,
-    })
-}
-
-fn window_bounds_mode_matches(lhs: WindowBounds, rhs: WindowBounds) -> bool {
-    matches!(
-        (lhs, rhs),
-        (WindowBounds::Windowed(_), WindowBounds::Windowed(_))
-            | (WindowBounds::Maximized(_), WindowBounds::Maximized(_))
-            | (WindowBounds::Fullscreen(_), WindowBounds::Fullscreen(_))
-    )
-}
-
-fn window_bounds_within_tolerance(lhs: WindowBounds, rhs: WindowBounds, tolerance_px: f32) -> bool {
-    if !window_bounds_mode_matches(lhs, rhs) {
-        return false;
-    }
-
-    let lhs = lhs.get_bounds();
-    let rhs = rhs.get_bounds();
-
-    (f32::from(lhs.origin.x) - f32::from(rhs.origin.x)).abs() <= tolerance_px
-        && (f32::from(lhs.origin.y) - f32::from(rhs.origin.y)).abs() <= tolerance_px
-        && (f32::from(lhs.size.width) - f32::from(rhs.size.width)).abs() <= tolerance_px
-        && (f32::from(lhs.size.height) - f32::from(rhs.size.height)).abs() <= tolerance_px
-}
-
-fn startup_window_position_expected_bounds_for_observation(
-    guard: &mut Option<StartupWindowPositionGuard>,
-    observed_bounds: WindowBounds,
-) -> Option<WindowBounds> {
-    let Some(current_guard) = guard.as_mut() else {
-        return None;
-    };
-
-    if window_bounds_within_tolerance(
-        observed_bounds,
-        current_guard.expected_bounds,
-        STARTUP_WINDOW_POSITION_TOLERANCE_PX,
-    ) {
-        *guard = None;
-        return None;
-    }
-
-    if current_guard.correction_attempts_remaining == 0 {
-        *guard = None;
-        return None;
-    }
-
-    current_guard.correction_attempts_remaining -= 1;
-    Some(current_guard.expected_bounds)
-}
-
-fn startup_window_position_expected_bounds_for_close_save(
-    guard: &Option<StartupWindowPositionGuard>,
-    observed_bounds: WindowBounds,
-) -> Option<WindowBounds> {
-    let Some(current_guard) = guard else {
-        return None;
-    };
-
-    if window_bounds_within_tolerance(
-        observed_bounds,
-        current_guard.expected_bounds,
-        STARTUP_WINDOW_POSITION_TOLERANCE_PX,
-    ) {
-        None
-    } else {
-        Some(current_guard.expected_bounds)
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn window_hwnd(window: &Window) -> Option<HWND> {
-    let handle = <Window as HasWindowHandle>::window_handle(window).ok()?;
-
-    match handle.as_raw() {
-        RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as _)),
-        _ => None,
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn current_window_border_offsets(hwnd: HWND) -> Option<(i32, i32)> {
-    let mut window_rect = RECT::default();
-    let mut client_rect = RECT::default();
-
-    unsafe {
-        if GetWindowRect(hwnd, &mut window_rect).is_err() {
-            return None;
-        }
-        if GetClientRect(hwnd, &mut client_rect).is_err() {
-            return None;
-        }
-    }
-
-    Some((
-        (window_rect.right - window_rect.left) - (client_rect.right - client_rect.left),
-        (window_rect.bottom - window_rect.top) - (client_rect.bottom - client_rect.top),
-    ))
-}
-
-#[cfg(target_os = "windows")]
-fn apply_windows_native_window_bounds(window: &mut Window, target_bounds: WindowBounds) {
-    let Some(hwnd) = window_hwnd(window) else {
-        trace_debug("window_position startup native apply skipped reason=no_hwnd");
-        return;
-    };
-
-    let Some((width_offset, height_offset)) = current_window_border_offsets(hwnd) else {
-        trace_debug("window_position startup native apply skipped reason=no_border_offsets");
-        return;
-    };
-
-    let restore_bounds = target_bounds.get_bounds();
-    let scale_factor = window.scale_factor();
-    let left = (f32::from(restore_bounds.origin.x) * scale_factor).round() as i32;
-    let top = (f32::from(restore_bounds.origin.y) * scale_factor).round() as i32;
-    let width = (f32::from(restore_bounds.size.width) * scale_factor).round() as i32;
-    let height = (f32::from(restore_bounds.size.height) * scale_factor).round() as i32;
-
-    let left_offset = width_offset / 2;
-    let top_offset = height_offset / 2;
-    let outer_left = left - left_offset;
-    let outer_top = top - top_offset;
-    let outer_width = width + width_offset;
-    let outer_height = height + height_offset;
-
-    let status = unsafe {
-        SetWindowPos(
-            hwnd,
-            None,
-            outer_left,
-            outer_top,
-            outer_width,
-            outer_height,
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
-        )
-    };
-
-    if let Err(error) = status {
-        trace_debug(format!(
-            "window_position startup native apply failed target_bounds={target_bounds:?} error={error}"
-        ));
-        return;
-    }
-
-    trace_debug(format!(
-        "window_position startup native apply target_bounds={target_bounds:?} outer_left={outer_left} outer_top={outer_top} outer_width={outer_width} outer_height={outer_height}"
-    ));
-}
-
-#[cfg(not(target_os = "windows"))]
-fn apply_windows_native_window_bounds(_window: &mut Window, _target_bounds: WindowBounds) {}
-
 pub struct Papyru2App {
     pub(crate) top_bars: Entity<TopBars>,
     pub(crate) singleline: Entity<crate::singleline_input::SingleLineInput>,
@@ -1036,6 +856,7 @@ pub struct Papyru2App {
     pub(crate) layout_split_state: Entity<ResizableState>,
     pub(crate) split_left_panel_size: Pixels,
     pub(crate) last_window_width: Pixels,
+    pub(crate) startup_window_position_guard: StartupWindowPositionGuard,
     pub(crate) layout_split_subscription: Subscription,
     pub(crate) file_workflow: crate::file_update_handler::SinglelineCreateFileWorkflow,
     pub(crate) editor_autosave: crate::file_update_handler::EditorAutoSaveCoordinator,
@@ -1225,7 +1046,7 @@ impl Papyru2App {
         window: &mut Window,
         app_paths: crate::path_resolver::AppPaths,
         restored_splitter_left_size: Option<f32>,
-        startup_window_position_guard: Rc<RefCell<Option<StartupWindowPositionGuard>>>,
+        restored_window_bounds: Option<WindowBounds>,
         ui_color_config: UiColorConfig,
         editor_config: EditorConfig,
         file_tree_config: FileTreeConfig,
@@ -1354,12 +1175,16 @@ impl Papyru2App {
 
         let window_position_path =
             app_paths.config_file_path(crate::window_position::WINDOW_POSITION_FILE_NAME);
-        let last_debounced_save = Rc::new(RefCell::new(None::<Instant>));
-        let debounced_save_clock = last_debounced_save.clone();
+        let mut last_debounced_save = None::<Instant>;
         let debounced_save_path = window_position_path.clone();
         let splitter_resize_save_path = window_position_path.clone();
         let observe_splitter_resize_save_path = window_position_path.clone();
-        let observe_startup_window_position_guard = startup_window_position_guard.clone();
+        if restored_window_bounds.is_some() {
+            // Complete placement in the opening update, even if no move or resize event fires.
+            cx.defer_in(window, |this, window, _| {
+                this.startup_window_position_guard.finish_startup(window);
+            });
+        }
 
         let layout_split_subscription = Self::subscribe_layout_split_state(
             &layout_split_state,
@@ -1599,7 +1424,8 @@ impl Papyru2App {
         ];
 
         subscriptions.push(cx.observe_window_bounds(window, move |this, window, cx| {
-            let current_width = current_window_width(window);
+            let observed_bounds = window.window_bounds();
+            let current_width = observed_bounds.get_bounds().size.width;
             if should_recreate_layout_split_state(this.last_window_width, current_width) {
                 trace_debug(format!(
                     "layout split window resize detected previous_width={} current_width={} preserved_left_size={}",
@@ -1615,35 +1441,19 @@ impl Papyru2App {
             }
             this.last_window_width = current_width;
 
-            let now = Instant::now();
-            let should_save = debounced_save_clock
-                .borrow()
-                .map(|last_save| now.duration_since(last_save) >= Duration::from_secs(1))
-                .unwrap_or(true);
-            if !should_save {
+            if !this.startup_window_position_guard.observe(observed_bounds) {
+                trace_debug(format!(
+                    "window_position startup save skipped observed={observed_bounds:?}"
+                ));
                 return;
             }
 
-            *debounced_save_clock.borrow_mut() = Some(now);
-            let state = this.capture_window_position_state(window, cx);
-            if let Some(observed_bounds) = state.to_window_bounds() {
-                let mut startup_window_position_guard =
-                    observe_startup_window_position_guard.borrow_mut();
-                if let Some(expected_bounds) = startup_window_position_expected_bounds_for_observation(
-                    &mut startup_window_position_guard,
-                    observed_bounds,
-                ) {
-                    trace_debug(format!(
-                        "window_position startup save guard skipped observed_bounds={observed_bounds:?} expected_bounds={expected_bounds:?} attempts_remaining={}",
-                        startup_window_position_guard
-                            .as_ref()
-                            .map(|guard| guard.correction_attempts_remaining)
-                            .unwrap_or(0)
-                    ));
-                    apply_windows_native_window_bounds(window, expected_bounds);
-                    return;
-                }
+            let now = Instant::now();
+            if last_debounced_save.is_some_and(|last| now.duration_since(last) < Duration::from_secs(1)) {
+                return;
             }
+            last_debounced_save = Some(now);
+            let state = this.capture_window_position_state(window, cx);
             trace_debug(format!(
                 "window_position debounced save path={} {}",
                 debounced_save_path.display(),
@@ -1682,11 +1492,10 @@ impl Papyru2App {
             file_tree,
             layout_split_state,
             split_left_panel_size,
-            last_window_width: startup_window_position_guard
-                .borrow()
-                .as_ref()
-                .map(|guard| guard.expected_bounds.get_bounds().size.width)
+            last_window_width: restored_window_bounds
+                .map(|bounds| bounds.get_bounds().size.width)
                 .unwrap_or_else(|| current_window_width(window)),
+            startup_window_position_guard: StartupWindowPositionGuard::new(restored_window_bounds),
             layout_split_subscription,
             file_workflow,
             editor_autosave,
@@ -2556,65 +2365,6 @@ mod tests {
         assert!(options.display_id.is_some());
         assert!(options.focus);
         assert!(options.show);
-    }
-
-    #[test]
-    fn win_test24_req_win20_startup_guard_skips_mismatched_first_observation() {
-        let expected_bounds = WindowBounds::Windowed(bounds(
-            point(px(997.0), px(-519.0)),
-            size(px(871.0), px(432.0)),
-        ));
-        let observed_bounds = WindowBounds::Windowed(bounds(
-            point(px(299.0), px(-1458.0)),
-            size(px(1280.0), px(845.0)),
-        ));
-        let mut guard = super::startup_window_position_guard(Some(expected_bounds));
-
-        let correction_bounds = super::startup_window_position_expected_bounds_for_observation(
-            &mut guard,
-            observed_bounds,
-        );
-
-        assert_eq!(correction_bounds, Some(expected_bounds));
-        assert_eq!(
-            guard.map(|guard| guard.correction_attempts_remaining),
-            Some(super::STARTUP_WINDOW_POSITION_CORRECTION_ATTEMPTS - 1)
-        );
-    }
-
-    #[test]
-    fn win_test25_req_win20_startup_guard_clears_once_bounds_match() {
-        let expected_bounds = WindowBounds::Windowed(bounds(
-            point(px(997.0), px(-519.0)),
-            size(px(871.0), px(432.0)),
-        ));
-        let mut guard = super::startup_window_position_guard(Some(expected_bounds));
-
-        let correction_bounds = super::startup_window_position_expected_bounds_for_observation(
-            &mut guard,
-            expected_bounds,
-        );
-
-        assert_eq!(correction_bounds, None);
-        assert_eq!(guard, None);
-    }
-
-    #[test]
-    fn win_test26_req_win20_close_save_guard_preserves_expected_bounds_while_startup_is_unstable() {
-        let expected_bounds = WindowBounds::Windowed(bounds(
-            point(px(997.0), px(-519.0)),
-            size(px(871.0), px(432.0)),
-        ));
-        let observed_bounds = WindowBounds::Windowed(bounds(
-            point(px(299.0), px(-1458.0)),
-            size(px(1280.0), px(845.0)),
-        ));
-        let guard = super::startup_window_position_guard(Some(expected_bounds));
-
-        let guarded_bounds =
-            super::startup_window_position_expected_bounds_for_close_save(&guard, observed_bounds);
-
-        assert_eq!(guarded_bounds, Some(expected_bounds));
     }
 
     fn req_colr_test_temp_root(name: &str) -> PathBuf {
@@ -3534,29 +3284,14 @@ pub fn run() {
                     let content_build_started = Instant::now();
                     crate::log::boot_profile_mark("startup.open_window_callback_enter");
 
-                    let startup_window_position_guard =
-                        Rc::new(RefCell::new(startup_window_position_guard(
-                            persisted_window_position
-                                .as_ref()
-                                .map(|_| startup_bounds),
-                        )));
-                    if startup_window_position_guard.borrow().is_some() {
-                        apply_windows_native_window_bounds(window, startup_bounds);
-                        let deferred_startup_bounds = startup_bounds;
-                        window.defer(cx, move |window, _| {
-                            apply_windows_native_window_bounds(window, deferred_startup_bounds);
-                        });
-                    }
-
                     let app_paths = app_paths.clone();
                     let single_instance_server = single_instance_server.clone();
-                    let app_startup_window_position_guard = startup_window_position_guard.clone();
                     let view = cx.new(|cx| {
                         Papyru2App::new(
                             window,
                             app_paths,
                             restored_splitter_left_size,
-                            app_startup_window_position_guard,
+                            persisted_window_position.as_ref().map(|_| startup_bounds),
                             ui_color_config,
                             editor_config,
                             file_tree_config,
@@ -3567,7 +3302,6 @@ pub fn run() {
 
                     let close_save_path = window_position_path.clone();
                     let close_view = view.clone();
-                    let close_startup_window_position_guard = startup_window_position_guard.clone();
                     window.on_window_should_close(cx, move |window, cx| {
                         let pre_close_saved = cx.update_entity(&close_view, |app, cx| {
                             app.flush_editor_content_before_context_switch("req-aus7-window-close", cx)
@@ -3584,39 +3318,6 @@ pub fn run() {
                         let state = cx.update_entity(&close_view, |app, cx| {
                             app.capture_window_position_state(window, cx)
                         });
-                        let state = if let Some(observed_bounds) = state.to_window_bounds() {
-                            if let Some(expected_bounds) =
-                                startup_window_position_expected_bounds_for_close_save(
-                                    &close_startup_window_position_guard.borrow(),
-                                    observed_bounds,
-                                )
-                            {
-                                let guarded_state = crate::window_position::WindowPositionState::from_window_bounds(
-                                    expected_bounds,
-                                    state.monitor_id,
-                                    state.monitor_uuid.clone(),
-                                    state.dpi_scale,
-                                )
-                                .with_splitter_sizes(
-                                    state
-                                        .splitter_sizes
-                                        .as_ref()
-                                        .map(|sizes| {
-                                            sizes.iter().copied().map(px).collect::<Vec<Pixels>>()
-                                        })
-                                        .unwrap_or_default()
-                                        .as_slice(),
-                                );
-                                trace_debug(format!(
-                                    "window_position close save guard replaced observed_bounds={observed_bounds:?} expected_bounds={expected_bounds:?}"
-                                ));
-                                guarded_state
-                            } else {
-                                state
-                            }
-                        } else {
-                            state
-                        };
                         trace_debug(format!(
                             "window_position close save path={} {}",
                             close_save_path.display(),
