@@ -178,6 +178,20 @@ fn runtime_profile_push_line(stage: &str, detail: String) {
         format!("[runtime-profile] epoch_ms={epoch_ms} stage={stage} {detail}\n")
     };
 
+    // Keep profile writes off the measured input-to-paint path. Normally the
+    // desktop test writes one batch on a clean close. Bound memory in long runs.
+    let line = if crate::gui_profile::enabled() {
+        static SESSION: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+        let mut session = SESSION.lock().unwrap_or_else(|err| err.into_inner());
+        session.push_str(&line);
+        if stage != crate::gui_profile::WINDOW_CLOSE && session.len() < 256 * 1024 {
+            return;
+        }
+        std::mem::take(&mut *session)
+    } else {
+        line
+    };
+
     if let Some(parent) = output_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

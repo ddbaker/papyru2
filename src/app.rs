@@ -3315,6 +3315,7 @@ pub fn run() {
                             app.stop_spellchecker_for_shutdown();
                         });
 
+                        crate::gui_profile::window_geometry(crate::gui_profile::WINDOW_CLOSE, window);
                         let state = cx.update_entity(&close_view, |app, cx| {
                             app.capture_window_position_state(window, cx)
                         });

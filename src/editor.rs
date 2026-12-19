@@ -87,6 +87,7 @@ fn build_editor_context_menu(
 pub struct Papyru2Editor {
     pub(crate) input_state: Entity<EditorState>,
     last_value: String,
+    probe: Option<std::rc::Rc<crate::gui_profile::EditorProbe>>,
     pending_programmatic_change_value: Option<String>,
     current_editing_file_path: Option<PathBuf>,
     _subscriptions: Vec<Subscription>,
@@ -369,6 +370,9 @@ impl Papyru2Editor {
                     }
 
                     if value != this.last_value {
+                        if let Some(probe) = &this.probe {
+                            probe.edit(cx);
+                        }
                         crate::log::trace_debug(format!(
                             "editor emit UserBufferChanged len={} cursor=({}, {})",
                             value.len(),
@@ -424,6 +428,7 @@ impl Papyru2Editor {
         Self {
             input_state,
             last_value,
+            probe: crate::gui_profile::EditorProbe::new(),
             pending_programmatic_change_value: None,
             current_editing_file_path: None,
             _subscriptions,
@@ -949,6 +954,9 @@ impl Render for Papyru2Editor {
                 )
                 .text_size(experimental_text_size_px),
             )
+            .when_some(self.probe.as_ref(), |row, probe| {
+                probe.observe(row, self.input_state.clone())
+            })
             .children(context_menu_element)
     }
 }

@@ -1,0 +1,15 @@
+[package]
+name = "papyru2-gui-tests"
+version = "0.1.0"
+publish = false
+edition = "2024"
+
+[[test]]
+name = "desktop"
+path = "desktop.rs"
+
+[dev-dependencies]
+anyhow = "1"
+toml = "1"
+
+[workspace]

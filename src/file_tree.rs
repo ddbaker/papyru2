@@ -1474,6 +1474,7 @@ fn profile_first_tree_row(row: Div, index: usize, item_id: &str, day: Option<&Pa
             move |bounds, _, window, _| {
                 if bounds.intersects(&window.content_mask().bounds) {
                     PAINTED.call_once(|| {
+                        crate::gui_profile::window_geometry("window.ready", window);
                         crate::log::runtime_profile_mark_detail(
                             "file_tree.first_visible_row_painted",
                             format!("index={index} daily_folder={daily_folder}"),

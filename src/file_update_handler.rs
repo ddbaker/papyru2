@@ -1592,6 +1592,7 @@ impl crate::app::Papyru2App {
         ));
 
         let now_local = Local::now();
+        let create_started = crate::gui_profile::enabled().then(Instant::now);
         match self.file_workflow.try_create_from_neutral(
             &singleline_snapshot.value,
             self.app_paths.user_document_dir.as_path(),
@@ -1599,6 +1600,13 @@ impl crate::app::Papyru2App {
             now_local,
         ) {
             Ok(Some(path)) => {
+                if let Some(started) = create_started {
+                    crate::log::runtime_profile_mark_timing(
+                        "file.create",
+                        started.elapsed(),
+                        String::new(),
+                    );
+                }
                 crate::log::trace_debug(format!("new_file_flow created path={}", path.display()));
                 self.sync_current_editing_path_to_components(Some(path.clone()), cx);
 
